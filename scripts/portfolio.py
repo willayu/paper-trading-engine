@@ -43,13 +43,20 @@ except ImportError:
 
 from corp_actions import apply_corp_actions
 
+_price_cache: dict[str, float | None] = {}
+
 
 def fetch_price(symbol: str) -> float | None:
+    sym = symbol.upper()
+    if sym in _price_cache:
+        return _price_cache[sym]
     try:
-        info = _info_from_chart(symbol.upper())
-        return float(info["regularMarketPrice"])
+        info = _info_from_chart(sym)
+        price = float(info["regularMarketPrice"])
     except Exception:
-        return None
+        price = None
+    _price_cache[sym] = price
+    return price
 
 
 def load_ledger(path: str) -> dict:
@@ -123,20 +130,16 @@ def show_portfolio(ledger: dict, verbose: bool = False):
 
     console.print(table)
 
-    # Account summary
-    total_equity = cash + total_mkt_value + total_unrealized if any(
-        p["side"] == "short" for p in positions.values()
-    ) else cash + total_mkt_value
-    # For shorts: equity = cash - short_mkt_value + unrealized from shorts
-    # Simplified: just use cash + long_value - short_liability
-    long_val = sum(
-        fetch_price(s) * p["qty"] for s, p in positions.items()
-        if p["side"] == "long" and fetch_price(s) is not None
-    )
-    short_liability = sum(
-        fetch_price(s) * p["qty"] for s, p in positions.items()
-        if p["side"] == "short" and fetch_price(s) is not None
-    )
+    long_val = 0.0
+    short_liability = 0.0
+    for sym, pos in positions.items():
+        p = fetch_price(sym)
+        if p is None:
+            continue
+        if pos["side"] == "long":
+            long_val += p * pos["qty"]
+        else:
+            short_liability += p * pos["qty"]
     total_equity = cash + long_val - short_liability
 
     initial = cfg["initial_cash"]

@@ -41,6 +41,8 @@
 | `initial_cash` | float | 初始资金，用于计算总收益率 |
 | `slippage_pct` | float | 滑点百分比。0.05 = 0.05%，买入加价/卖出减价 |
 | `commission_per_trade` | float | 每笔交易的固定手续费（美元） |
+| `cash_apr` | float | 闲余现金年化利率（%）。默认 4.5 |
+| `short_borrow_apr` | float | 空仓融券年化费率（%）。默认 5.0 |
 
 ### positions[symbol]
 
@@ -179,3 +181,69 @@ ledger 顶层字段 `last_corp_action_check` (YYYY-MM-DD)，记录上次校正�
 - 仅多仓获得分红派发：`cash += dividend × qty`
 - 空仓暂不扣除分红（简化处理）
 - 分红金额为 Yahoo 报告的每股税前金额
+
+## 利息与融券费（INTEREST 条目）
+
+### 日度累积公式
+
+```
+cash_interest = max(0, cash) × (cash_apr / 100) / 365
+borrow_fee    = short_market_value × (short_borrow_apr / 100) / 365
+net           = cash_interest - borrow_fee
+```
+
+### INTEREST 记录
+
+```json
+{
+  "id": "ACCRUE-2025-03-10",
+  "ts": "2025-03-10T20:00:00+00:00",
+  "action": "INTEREST",
+  "cash_interest": 8.80,
+  "borrow_fee": 0.00,
+  "net": 8.80,
+  "cash_balance": 71290.93,
+  "short_mkt_value": 0.00
+}
+```
+
+### 防重复：last_accrue_date
+
+ledger 顶层字段 `last_accrue_date` (YYYY-MM-DD)。同一日期重复调用会跳过。
+
+### 批量累积（回测）
+
+`accrue.py --range START:END` 逐日累积，安全处理重复日期。
+
+## 净值曲线（Equity Snapshots）
+
+### 数据结构
+
+```json
+{
+  "equity_snapshots": [
+    {
+      "ts": "2025-01-02T20:00:00+00:00",
+      "equity": 99998.85,
+      "cash": 47671.85,
+      "long_value": 52327.00,
+      "short_liability": 0.00
+    }
+  ]
+}
+```
+
+### 自动记录时机
+
+- 每次交易执行后（buy/sell/short/cover）
+- 每日利息累积后（accrue.py）
+
+### 分析指标
+
+| 指标 | 说明 |
+|------|------|
+| Total Return | (final_equity - initial) / initial |
+| Annualized Return | 复合年化，按实际天数折算 |
+| Max Drawdown | equity 相对历史峰值的最大回撤百分比 |
+| Sharpe Ratio | 年化超额收益 / 年化波动率（rf = 4.5%） |
+| Sortino Ratio | 年化超额收益 / 年化下行波动率 |

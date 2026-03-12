@@ -25,6 +25,8 @@ description: >-
 | `scripts/trade.py` | 交易执行（buy/sell/short/cover）+ 配置 + 重置 |
 | `scripts/portfolio.py` | 持仓查看 + 账户总览 + 绩效报告 + 自动校正 |
 | `scripts/corp_actions.py` | 拆股/分红检测与调整（可独立运行） |
+| `scripts/accrue.py` | 每日利息累积 + 融券费扣除 |
+| `scripts/equity_curve.py` | 净值曲线分析 + 图表（drawdown/Sharpe/Sortino） |
 
 账本文件: `ledger.json`（自动创建，初始资金 $100,000）
 
@@ -99,6 +101,8 @@ python3 scripts/trade.py config --slippage 0.1 --commission 2.0
 | `slippage_pct` | 0.05% | 买入价上浮、卖出价下浮 |
 | `commission_per_trade` | $1.00 | 每笔交易固定手续费 |
 | `initial_cash` | $100,000 | 初始虚拟资金 |
+| `cash_apr` | 4.50% | 闲余现金年化利率 |
+| `short_borrow_apr` | 5.00% | 空仓融券年化费率 |
 
 ### 重置账户
 
@@ -184,6 +188,51 @@ python3 scripts/portfolio.py show --no-adjust
 ### 防重复机制
 
 ledger 中的 `last_corp_action_check` 时间戳确保同一事件不会被重复应用。
+
+---
+
+## 资金时间价值（利息与融券费）
+
+闲余现金每日按 `cash_apr` 生息，空仓每日按 `short_borrow_apr` 扣费。
+
+```bash
+# 单日累积（今天）
+python3 scripts/accrue.py
+
+# 指定日期
+python3 scripts/accrue.py --date 2025-03-01
+
+# 批量回测（日期范围）
+python3 scripts/accrue.py --range 2025-01-01:2025-03-10
+
+# 调整利率
+python3 scripts/trade.py config --cash-apr 5.0 --short-borrow-apr 8.0
+```
+
+公式（每日简单利息）：
+- 现金利息 = cash × (cash_apr / 100) / 365
+- 融券费 = short_market_value × (short_borrow_apr / 100) / 365
+- 净额计入现金，记录为 `INTEREST` 条目
+
+---
+
+## 净值曲线（Equity Curve）
+
+每次交易和利息累积后自动记录 equity snapshot。
+
+```bash
+# 分析 + 生成图表
+python3 scripts/equity_curve.py
+
+# 仅输出指标，不生成图表
+python3 scripts/equity_curve.py --no-chart
+
+# 自定义图表路径
+python3 scripts/equity_curve.py --chart /tmp/my_curve.png
+```
+
+输出指标：Total Return、Annualized Return、Max Drawdown、Sharpe Ratio、Sortino Ratio。
+图表：净值折线 + 回撤区域着色，输出 `CHART_PATH:` 供 agent 发送。
 
 ---
 

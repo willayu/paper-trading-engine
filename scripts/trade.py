@@ -120,10 +120,13 @@ def _default_ledger_data(initial_cash: float = 100_000.0) -> dict:
             "initial_cash": initial_cash,
             "slippage_pct": 0.05,
             "commission_per_trade": 1.0,
+            "cash_apr": 4.5,
+            "short_borrow_apr": 5.0,
         },
         "cash": initial_cash,
         "positions": {},
         "trade_log": [],
+        "equity_snapshots": [],
     }
 
 
@@ -142,6 +145,46 @@ def save_ledger(data: dict, path: Path | str = DEFAULT_LEDGER):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Equity snapshot — records a point on the equity curve after each event
+# ---------------------------------------------------------------------------
+
+def record_equity_snapshot(ledger: dict, ts: str | None = None,
+                           price_overrides: dict[str, float] | None = None):
+    """Append a snapshot to ledger["equity_snapshots"].
+
+    price_overrides: {SYMBOL: price} for backtest mode (skip live fetch).
+    """
+    cash = ledger["cash"]
+    positions = ledger.get("positions", {})
+    long_val = 0.0
+    short_liability = 0.0
+
+    for sym, pos in positions.items():
+        if price_overrides and sym in price_overrides:
+            p = price_overrides[sym]
+        else:
+            try:
+                p = fetch_price(sym)
+            except Exception:
+                continue
+        if pos["side"] == "long":
+            long_val += p * pos["qty"]
+        else:
+            short_liability += p * pos["qty"]
+
+    equity = round(cash + long_val - short_liability, 2)
+    snap = {
+        "ts": ts or datetime.now(timezone.utc).isoformat(),
+        "equity": equity,
+        "cash": round(cash, 2),
+        "long_value": round(long_val, 2),
+        "short_liability": round(short_liability, 2),
+    }
+    ledger.setdefault("equity_snapshots", []).append(snap)
+    return snap
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +256,7 @@ def execute_buy(ledger: dict, symbol: str, qty: int, limit_price: float | None =
         commission=commission, total_cost=round(cost, 2), price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
+    record_equity_snapshot(ledger, ts=ts, price_overrides={symbol: market_price})
     return entry
 
 
@@ -252,6 +296,7 @@ def execute_sell(ledger: dict, symbol: str, qty: int, limit_price: float | None 
         price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
+    record_equity_snapshot(ledger, ts=ts, price_overrides={symbol: market_price})
     return entry
 
 
@@ -291,6 +336,7 @@ def execute_short(ledger: dict, symbol: str, qty: int, limit_price: float | None
         commission=commission, proceeds=round(proceeds, 2), price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
+    record_equity_snapshot(ledger, ts=ts, price_overrides={symbol: market_price})
     return entry
 
 
@@ -331,6 +377,7 @@ def execute_cover(ledger: dict, symbol: str, qty: int, limit_price: float | None
         price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
+    record_equity_snapshot(ledger, ts=ts, price_overrides={symbol: market_price})
     return entry
 
 
@@ -378,6 +425,12 @@ def cmd_config(ledger: dict, args):
     if args.initial_cash is not None:
         cfg["initial_cash"] = args.initial_cash
         changed = True
+    if getattr(args, "cash_apr", None) is not None:
+        cfg["cash_apr"] = args.cash_apr
+        changed = True
+    if getattr(args, "short_borrow_apr", None) is not None:
+        cfg["short_borrow_apr"] = args.short_borrow_apr
+        changed = True
 
     table = Table(title="Account Config")
     table.add_column("Parameter", style="cyan")
@@ -385,6 +438,8 @@ def cmd_config(ledger: dict, args):
     table.add_row("Initial Cash", f"${cfg['initial_cash']:,.2f}")
     table.add_row("Slippage", f"{cfg['slippage_pct']:.2f}%")
     table.add_row("Commission / Trade", f"${cfg['commission_per_trade']:.2f}")
+    table.add_row("Cash APR", f"{cfg.get('cash_apr', 0):.2f}%")
+    table.add_row("Short Borrow APR", f"{cfg.get('short_borrow_apr', 0):.2f}%")
     console.print(table)
     if changed:
         console.print("[green]Config updated.[/green]")
@@ -394,8 +449,11 @@ def cmd_config(ledger: dict, args):
 def cmd_reset(ledger: dict, args):
     initial = args.cash if args.cash else ledger["config"]["initial_cash"]
     new = _default_ledger_data(initial)
-    new["config"] = ledger["config"]
-    new["config"]["initial_cash"] = initial
+    default_cfg = new["config"]
+    old_cfg = ledger.get("config", {})
+    merged_cfg = {**default_cfg, **old_cfg}
+    merged_cfg["initial_cash"] = initial
+    new["config"] = merged_cfg
     new["cash"] = initial
     ledger.clear()
     ledger.update(new)
@@ -458,6 +516,8 @@ def main():
     p_cfg.add_argument("--slippage", type=float, default=None, help="Slippage %%")
     p_cfg.add_argument("--commission", type=float, default=None, help="Commission per trade ($)")
     p_cfg.add_argument("--initial-cash", type=float, default=None)
+    p_cfg.add_argument("--cash-apr", type=float, default=None, help="Cash interest APR %%")
+    p_cfg.add_argument("--short-borrow-apr", type=float, default=None, help="Short borrow APR %%")
 
     # reset
     p_reset = sub.add_parser("reset", help="Reset ledger to initial state")
@@ -525,6 +585,19 @@ def show_trade_log(ledger: dict, n: int = 20):
                 str(t.get("qty", "")),
                 f"${t.get('dividend_per_share', 0):.3f}/sh",
                 f"[green]+{payout:,.2f}[/green]",
+            )
+        elif action == "INTEREST":
+            net = t.get("net", 0)
+            net_color = "green" if net >= 0 else "red"
+            detail = ""
+            if t.get("cash_interest", 0) > 0:
+                detail += f"+${t['cash_interest']:.2f}"
+            if t.get("borrow_fee", 0) > 0:
+                detail += f" -${t['borrow_fee']:.2f}"
+            table.add_row(
+                t["id"], ts_short, "[blue]INT[/blue]", "",
+                detail.strip(), "",
+                f"[{net_color}]{net:+,.2f}[/{net_color}]",
             )
         else:
             pnl = t.get("realized_pnl")
