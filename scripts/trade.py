@@ -478,6 +478,118 @@ def _parse_date(date_str: str | None) -> date_type | None:
     return date_type.fromisoformat(date_str)
 
 
+def cmd_backtest(ledger: dict, args):
+    """Execute trades from a CSV file with automatic daily accrue + corp_actions.
+
+    CSV format: date,action,symbol,qty[,price]
+    - date: YYYY-MM-DD
+    - action: buy / sell / short / cover
+    - symbol: ticker
+    - qty: integer
+    - price: optional override (if omitted, fetches historical close)
+
+    Rows are sorted by date. On each new day, the engine first:
+      1) Accrues interest for all days since last accrual
+      2) Applies corporate actions up to that date
+    Then executes the day's trades.
+    """
+    import csv
+    from itertools import groupby
+    from accrue import accrue_range
+    from corp_actions import apply_corp_actions
+
+    csv_path = Path(args.file)
+    if not csv_path.exists():
+        console.print(f"[red]File not found: {csv_path}[/red]")
+        return
+
+    with open(csv_path, newline="") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+
+    if not rows:
+        console.print("[yellow]CSV is empty.[/yellow]")
+        return
+
+    for r in rows:
+        r["_date"] = date_type.fromisoformat(r["date"])
+    rows.sort(key=lambda r: r["_date"])
+
+    validate_date(rows[-1]["_date"])
+
+    dispatch = {
+        "buy": execute_buy,
+        "sell": execute_sell,
+        "short": execute_short,
+        "cover": execute_cover,
+    }
+
+    total_trades = 0
+    total_skipped = 0
+    prev_date: date_type | None = None
+    verbose_accrue = not args.quiet
+
+    for trade_date, day_rows in groupby(rows, key=lambda r: r["_date"]):
+        day_rows = list(day_rows)
+
+        # --- Day boundary: accrue + corp_actions ---
+        if prev_date is not None:
+            accrue_start = prev_date + timedelta(days=1)
+        else:
+            accrue_start = trade_date
+
+        if accrue_start <= trade_date:
+            n_accrued = accrue_range(ledger, accrue_start, trade_date,
+                                     verbose=verbose_accrue)
+            if n_accrued and verbose_accrue:
+                console.print(f"[dim]  Accrued {n_accrued} day(s) up to {trade_date}[/dim]")
+
+        if ledger.get("positions"):
+            n_adj = apply_corp_actions(
+                ledger, verbose=verbose_accrue,
+                as_of_date=trade_date.isoformat(),
+            )
+            if n_adj and verbose_accrue:
+                console.print(f"[dim]  {n_adj} corp action(s) applied for {trade_date}[/dim]")
+
+        # --- Execute day's trades ---
+        for r in day_rows:
+            action = r["action"].strip().lower()
+            fn = dispatch.get(action)
+            if fn is None:
+                console.print(f"[yellow]Unknown action '{action}' on {r['date']}, skipping[/yellow]")
+                total_skipped += 1
+                continue
+
+            symbol = r["symbol"].strip().upper()
+            qty = int(r["qty"])
+            price_str = r.get("price", "").strip()
+            override_price = float(price_str) if price_str else None
+
+            result = fn(ledger, symbol, qty,
+                        limit_price=None,
+                        override_price=override_price,
+                        override_date=trade_date)
+            if result is not None:
+                total_trades += 1
+            else:
+                total_skipped += 1
+
+        prev_date = trade_date
+
+    # Summary
+    console.print(Panel(
+        f"Executed: [bold]{total_trades}[/bold] trades\n"
+        f"Skipped:  {total_skipped}\n"
+        f"Date range: {rows[0]['date']} → {rows[-1]['date']}\n"
+        f"Cash: [bold]${ledger['cash']:,.2f}[/bold]  |  "
+        f"Positions: {len(ledger.get('positions', {}))}  |  "
+        f"Snapshots: {len(ledger.get('equity_snapshots', []))}",
+        title="Backtest Complete",
+        border_style="bright_green",
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Paper Trading Engine")
     parser.add_argument("--ledger", default=str(DEFAULT_LEDGER), help="Path to ledger JSON")
@@ -511,6 +623,12 @@ def main():
     p_cover.add_argument("--limit", type=float, default=None, help="Limit price")
     _add_time_travel_args(p_cover)
 
+    # backtest
+    p_bt = sub.add_parser("backtest", help="Batch replay trades from CSV")
+    p_bt.add_argument("file", help="CSV file: date,action,symbol,qty[,price]")
+    p_bt.add_argument("--quiet", "-q", action="store_true",
+                      help="Suppress daily accrue/corp_actions output")
+
     # config
     p_cfg = sub.add_parser("config", help="View/edit account config")
     p_cfg.add_argument("--slippage", type=float, default=None, help="Slippage %%")
@@ -542,6 +660,8 @@ def main():
         execute_short(ledger, args.symbol, args.qty, args.limit, override_price, override_date)
     elif args.cmd == "cover":
         execute_cover(ledger, args.symbol, args.qty, args.limit, override_price, override_date)
+    elif args.cmd == "backtest":
+        cmd_backtest(ledger, args)
     elif args.cmd == "config":
         cmd_config(ledger, args)
     elif args.cmd == "reset":

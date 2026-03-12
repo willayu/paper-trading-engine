@@ -80,8 +80,12 @@ def fetch_corp_actions(symbol: str, range_str: str = "2y") -> dict:
 # Apply adjustments to ledger
 # ---------------------------------------------------------------------------
 
-def apply_corp_actions(ledger: dict, save_fn=None, verbose: bool = True) -> int:
+def apply_corp_actions(ledger: dict, save_fn=None, verbose: bool = True,
+                       as_of_date: str | None = None) -> int:
     """Scan all held positions for new corporate actions and apply them.
+
+    as_of_date: if set (YYYY-MM-DD), only process events up to this date
+                instead of today. Used by backtest mode.
 
     Returns the number of adjustments applied.
     """
@@ -90,7 +94,7 @@ def apply_corp_actions(ledger: dict, save_fn=None, verbose: bool = True) -> int:
         return 0
 
     last_check = ledger.get("last_corp_action_check", "1970-01-01")
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now_str = as_of_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     adjustments = 0
 
     for symbol in list(positions.keys()):

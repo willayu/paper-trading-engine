@@ -138,15 +138,35 @@ python3 scripts/trade.py buy TSLA 10 --date 2024-12-20 --price 420.50
 python3 scripts/trade.py sell TSLA 10 --date 2025-06-10 --price 350.00
 ```
 
-### 回测脚本对接
+### 批量回测（CSV 模式）
 
-外部策略引擎可按日期循环调用 `trade.py`，实现完整历史回测:
+将交易计划写入 CSV，一条命令完成整个回测。引擎自动按日期分组，每跨一天先执行利息累积 + 拆股分红校正，然后执行当天交易。
 
 ```bash
-for date in 2024-01-02 2024-01-03 ...; do
-  python3 scripts/trade.py buy AAPL 10 --date $date --price $price
-done
-python3 scripts/portfolio.py show -v
+python3 scripts/trade.py backtest trades.csv
+python3 scripts/trade.py backtest trades.csv -q   # 静默模式（抑制每日利息输出）
+```
+
+CSV 格式（`date,action,symbol,qty[,price]`）:
+
+```csv
+date,action,symbol,qty,price
+2024-05-01,buy,NVDA,50,880.00
+2024-07-01,sell,NVDA,200,116.00
+2024-09-15,sell,NVDA,300,137.00
+```
+
+- `price` 列可选——省略则自动查 Yahoo 历史收盘价
+- 行按日期排序执行，同日内按 CSV 顺序
+- 每跨入新一天：自动 `accrue`（利息/融券费）+ `corp_actions`（拆股/分红）
+- 单进程内存操作，一次保存，比循环调用 CLI 快几十倍
+
+### 单笔时间漫游
+
+单笔交易仍支持 `--date` / `--price` 参数，不触发自动 accrue/corp_actions（保持轻量）:
+
+```bash
+python3 scripts/trade.py buy TSLA 10 --date 2024-12-20 --price 420.50
 ```
 
 > **安全限制**: `--date` 不允许未来日期，防止穿越交易。
