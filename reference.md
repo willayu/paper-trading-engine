@@ -18,14 +18,15 @@
   "trade_log": [
     {
       "id": "a1b2c3d4",
-      "ts": "2026-03-12T10:05:00+00:00",
+      "ts": "2024-12-20T20:00:00+00:00",
       "action": "BUY",
       "symbol": "TSLA",
       "qty": 10,
-      "market_price": 245.00,
-      "exec_price": 245.12,
+      "market_price": 420.50,
+      "exec_price": 420.71,
       "commission": 1.0,
-      "total_cost": 2452.20
+      "total_cost": 4208.10,
+      "price_source": "injected"
     }
   ]
 }
@@ -64,6 +65,30 @@
 | `total_cost` | float | BUY/COVER: 总支出 |
 | `proceeds` | float | SELL/SHORT: 总收入 |
 | `realized_pnl` | float | SELL/COVER: 已实现盈亏（含手续费） |
+| `price_source` | str | 价格来源: `"live"` / `"historical(YYYY-MM-DD)"` / `"injected"` |
+
+## 时间漫游（回测模式）
+
+### 定价优先级
+
+```
+--price 提供 → 直接使用（source: "injected"）
+--date 提供  → Yahoo 历史收盘价（source: "historical(date)"）
+均未提供    → Yahoo 实时报价（source: "live"）
+```
+
+### 时间戳规则
+
+- `--date` 指定时，trade_log.ts 设为该日 20:00 UTC（模拟美东收盘）
+- 未指定时，使用当前 UTC 时间
+- `--date` 不允许未来日期（> today），拒绝执行
+
+### 历史价格查找
+
+当 `--date` 指定但 `--price` 未指定时：
+1. 从 Yahoo v8 chart API 拉取足够长度的日线数据
+2. 查找 <= target_date 的最近一个交易日收盘价
+3. 自动处理周末/节假日（回退到前一个交易日）
 
 ## 撮合公式
 

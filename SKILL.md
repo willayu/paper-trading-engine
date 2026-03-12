@@ -2,14 +2,15 @@
 name: paper-trading-engine
 description: >-
   Virtual paper trading engine with position management: buy, sell, short, cover
-  using real-time Yahoo Finance prices. JSON-based ledger with slippage and
-  commission simulation. Use when the user wants to paper trade, simulate trades,
-  manage a virtual portfolio, or check paper trading P&L.
+  using real-time or historical Yahoo Finance prices. JSON-based ledger with
+  slippage and commission simulation. Supports backtesting via --date/--price
+  injection. Use when the user wants to paper trade, simulate trades, backtest
+  strategies, manage a virtual portfolio, or check paper trading P&L.
 ---
 
 # Paper Trading Engine
 
-本地 JSON 账本驱动的虚拟撮合系统。基于 Yahoo Finance 实时报价执行买入、卖出、做空、平仓，支持滑点和手续费模拟。
+本地 JSON 账本驱动的虚拟撮合系统。基于 Yahoo Finance 实时/历史报价执行买入、卖出、做空、平仓，支持滑点和手续费模拟，支持时间漫游回测。
 
 > **前置依赖**: 本 skill 复用 `stock-market-pro` 的 `yf.py` 获取报价（rate-limit bypass）。
 > 两个 skill 需在同一 `skills/` 目录下。
@@ -106,9 +107,49 @@ python3 scripts/trade.py reset --cash 50000
 
 ---
 
+## 时间漫游（回测模式）
+
+所有交易子命令（buy/sell/short/cover）均支持 `--date` 和 `--price` 参数，可脱离实时行情执行历史回测。
+
+### 三种定价模式
+
+| 模式 | 参数 | 价格来源 |
+|------|------|----------|
+| 实时 | （无） | Yahoo Finance 当前报价 |
+| 历史 | `--date 2024-06-15` | 自动获取该日收盘价 |
+| 注入 | `--date 2024-06-15 --price 172.50` | 使用指定价格（跳过 API） |
+
+### 示例
+
+```bash
+# 用历史收盘价交易（自动查 Yahoo）
+python3 scripts/trade.py buy TSLA 10 --date 2024-12-20
+
+# 直接注入价格（外部回测脚本批量喂价）
+python3 scripts/trade.py buy TSLA 10 --date 2024-12-20 --price 420.50
+
+# 半年后卖出
+python3 scripts/trade.py sell TSLA 10 --date 2025-06-10 --price 350.00
+```
+
+### 回测脚本对接
+
+外部策略引擎可按日期循环调用 `trade.py`，实现完整历史回测:
+
+```bash
+for date in 2024-01-02 2024-01-03 ...; do
+  python3 scripts/trade.py buy AAPL 10 --date $date --price $price
+done
+python3 scripts/portfolio.py show -v
+```
+
+> **安全限制**: `--date` 不允许未来日期，防止穿越交易。
+
+---
+
 ## 撮合逻辑
 
-1. **实时报价**: 通过 Yahoo v8 chart API 获取最新价（无 crumb，抗限流）
+1. **报价获取**: 实时 → Yahoo v8 chart API | 历史 → `--date` 自动查询 | 注入 → `--price` 直接使用
 2. **滑点模拟**: 买入 → `price * (1 + slippage%)`，卖出 → `price * (1 - slippage%)`
 3. **手续费**: 每笔交易扣除固定费用
 4. **限价单**: `--limit` 参数，不满足条件时自动跳过
@@ -121,9 +162,10 @@ python3 scripts/trade.py reset --cash 50000
 当用户要求执行交易时:
 
 1. 确认操作（买/卖/做空/平仓）、标的、数量
-2. 执行 `trade.py` 对应子命令
-3. 输出成交确认（含执行价、滑点、手续费）
-4. 如需要，用 `portfolio.py show` 展示最新持仓
+2. 若涉及历史回测，加上 `--date` / `--price`
+3. 执行 `trade.py` 对应子命令
+4. 输出成交确认（含执行价、滑点、手续费、价格来源）
+5. 如需要，用 `portfolio.py show` 展示最新持仓
 
 当用户要求查看账户时:
 

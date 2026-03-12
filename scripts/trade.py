@@ -8,7 +8,8 @@
 # ]
 # ///
 """
-Paper Trading Engine — execute trades against real-time Yahoo Finance prices.
+Paper Trading Engine — execute trades against real-time Yahoo Finance prices,
+with optional historical date/price injection for backtesting.
 
 Ledger is a single JSON file storing account state:
   cash, positions (long & short), trade log, and config (slippage / commission).
@@ -22,9 +23,10 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date as date_type, timedelta
 from pathlib import Path
 
+import pandas as pd
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
@@ -40,14 +42,14 @@ DEFAULT_LEDGER = SKILL_DIR / "ledger.json"
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(SCRIPTS_DIR))
 try:
-    from yf import _info_from_chart
+    from yf import _info_from_chart, _history_fallback
 except ImportError:
     _STOCK_PRO_SCRIPTS = Path(os.environ.get(
         "STOCK_PRO_SCRIPTS",
         str(SKILL_DIR.parent / "stock-market-pro" / "scripts"),
     ))
     sys.path.insert(0, str(_STOCK_PRO_SCRIPTS))
-    from yf import _info_from_chart
+    from yf import _info_from_chart, _history_fallback
 
 
 def fetch_price(symbol: str) -> float:
@@ -57,6 +59,54 @@ def fetch_price(symbol: str) -> float:
     if price is None:
         raise ValueError(f"Cannot fetch price for {symbol}")
     return float(price)
+
+
+def fetch_historical_price(symbol: str, target_date: date_type) -> float:
+    """Return closing price for *symbol* on or just before *target_date*.
+
+    Calculates the exact range from target_date back to today, then fetches
+    enough daily bars to cover the window (plus margin for weekends/holidays).
+    """
+    today = date_type.today()
+    days_ago = (today - target_date).days
+    range_days = max(days_ago + 10, 15)
+    range_str = f"{range_days}d" if range_days <= 360 else f"{range_days // 30 + 1}mo"
+    df = _history_fallback(symbol.upper(), range_str, "1d")
+    if df.empty:
+        raise ValueError(f"No historical data for {symbol}")
+    df.index = df.index.normalize()
+    target_ts = pd.Timestamp(target_date)
+    candidates = df[df.index <= target_ts]
+    if candidates.empty:
+        raise ValueError(f"No price data for {symbol} on or before {target_date}")
+    return float(candidates["Close"].iloc[-1])
+
+
+def resolve_price(symbol: str, override_price: float | None = None,
+                  override_date: date_type | None = None) -> tuple[float, str]:
+    """Return (price, source_label). Prioritizes override_price > historical > live."""
+    if override_price is not None:
+        return override_price, "injected"
+    if override_date is not None:
+        p = fetch_historical_price(symbol, override_date)
+        return p, f"historical({override_date})"
+    return fetch_price(symbol), "live"
+
+
+def resolve_timestamp(override_date: date_type | None = None) -> str:
+    """Return ISO timestamp: use override_date (at market close 20:00 UTC) or now."""
+    if override_date is not None:
+        dt = datetime(override_date.year, override_date.month, override_date.day,
+                      20, 0, 0, tzinfo=timezone.utc)
+        return dt.isoformat()
+    return datetime.now(timezone.utc).isoformat()
+
+
+def validate_date(d: date_type | None):
+    """Reject dates in the future."""
+    if d is not None and d > date_type.today():
+        console.print(f"[red]Cannot trade in the future: {d} > today ({date_type.today()})[/red]")
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -112,20 +162,21 @@ def calc_commission(cfg: dict) -> float:
 # Trade execution
 # ---------------------------------------------------------------------------
 
-def _record_trade(ledger: dict, **kwargs):
+def _record_trade(ledger: dict, ts_override: str | None = None, **kwargs):
     entry = {
         "id": str(uuid.uuid4())[:8],
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": ts_override or datetime.now(timezone.utc).isoformat(),
         **kwargs,
     }
     ledger["trade_log"].append(entry)
     return entry
 
 
-def execute_buy(ledger: dict, symbol: str, qty: int, limit_price: float | None = None):
+def execute_buy(ledger: dict, symbol: str, qty: int, limit_price: float | None = None,
+                override_price: float | None = None, override_date: date_type | None = None):
     symbol = symbol.upper()
     cfg = ledger["config"]
-    market_price = fetch_price(symbol)
+    market_price, price_src = resolve_price(symbol, override_price, override_date)
     exec_price = limit_price if limit_price else apply_slippage(market_price, "buy", cfg["slippage_pct"])
 
     if limit_price and market_price > limit_price:
@@ -155,19 +206,21 @@ def execute_buy(ledger: dict, symbol: str, qty: int, limit_price: float | None =
     pos["side"] = "long"
     ledger["positions"][symbol] = pos
 
+    ts = resolve_timestamp(override_date)
     entry = _record_trade(
-        ledger, action="BUY", symbol=symbol, qty=qty,
+        ledger, ts_override=ts, action="BUY", symbol=symbol, qty=qty,
         market_price=market_price, exec_price=exec_price,
-        commission=commission, total_cost=round(cost, 2),
+        commission=commission, total_cost=round(cost, 2), price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
     return entry
 
 
-def execute_sell(ledger: dict, symbol: str, qty: int, limit_price: float | None = None):
+def execute_sell(ledger: dict, symbol: str, qty: int, limit_price: float | None = None,
+                 override_price: float | None = None, override_date: date_type | None = None):
     symbol = symbol.upper()
     cfg = ledger["config"]
-    market_price = fetch_price(symbol)
+    market_price, price_src = resolve_price(symbol, override_price, override_date)
     exec_price = limit_price if limit_price else apply_slippage(market_price, "sell", cfg["slippage_pct"])
 
     if limit_price and market_price < limit_price:
@@ -191,20 +244,23 @@ def execute_sell(ledger: dict, symbol: str, qty: int, limit_price: float | None 
     else:
         ledger["positions"][symbol] = pos
 
+    ts = resolve_timestamp(override_date)
     entry = _record_trade(
-        ledger, action="SELL", symbol=symbol, qty=qty,
+        ledger, ts_override=ts, action="SELL", symbol=symbol, qty=qty,
         market_price=market_price, exec_price=exec_price,
         commission=commission, proceeds=round(proceeds, 2), realized_pnl=pnl,
+        price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
     return entry
 
 
-def execute_short(ledger: dict, symbol: str, qty: int, limit_price: float | None = None):
+def execute_short(ledger: dict, symbol: str, qty: int, limit_price: float | None = None,
+                  override_price: float | None = None, override_date: date_type | None = None):
     """Open or add to a short position."""
     symbol = symbol.upper()
     cfg = ledger["config"]
-    market_price = fetch_price(symbol)
+    market_price, price_src = resolve_price(symbol, override_price, override_date)
     exec_price = limit_price if limit_price else apply_slippage(market_price, "sell", cfg["slippage_pct"])
 
     if limit_price and market_price < limit_price:
@@ -228,20 +284,22 @@ def execute_short(ledger: dict, symbol: str, qty: int, limit_price: float | None
     pos["side"] = "short"
     ledger["positions"][symbol] = pos
 
+    ts = resolve_timestamp(override_date)
     entry = _record_trade(
-        ledger, action="SHORT", symbol=symbol, qty=qty,
+        ledger, ts_override=ts, action="SHORT", symbol=symbol, qty=qty,
         market_price=market_price, exec_price=exec_price,
-        commission=commission, proceeds=round(proceeds, 2),
+        commission=commission, proceeds=round(proceeds, 2), price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
     return entry
 
 
-def execute_cover(ledger: dict, symbol: str, qty: int, limit_price: float | None = None):
+def execute_cover(ledger: dict, symbol: str, qty: int, limit_price: float | None = None,
+                  override_price: float | None = None, override_date: date_type | None = None):
     """Close (cover) a short position."""
     symbol = symbol.upper()
     cfg = ledger["config"]
-    market_price = fetch_price(symbol)
+    market_price, price_src = resolve_price(symbol, override_price, override_date)
     exec_price = limit_price if limit_price else apply_slippage(market_price, "buy", cfg["slippage_pct"])
 
     if limit_price and market_price > limit_price:
@@ -265,10 +323,12 @@ def execute_cover(ledger: dict, symbol: str, qty: int, limit_price: float | None
     else:
         ledger["positions"][symbol] = pos
 
+    ts = resolve_timestamp(override_date)
     entry = _record_trade(
-        ledger, action="COVER", symbol=symbol, qty=qty,
+        ledger, ts_override=ts, action="COVER", symbol=symbol, qty=qty,
         market_price=market_price, exec_price=exec_price,
         commission=commission, total_cost=round(cost, 2), realized_pnl=pnl,
+        price_source=price_src,
     )
     _print_trade_confirmation(entry, ledger["cash"])
     return entry
@@ -287,13 +347,19 @@ def _print_trade_confirmation(entry: dict, remaining_cash: float):
         pnl_color = "green" if pnl >= 0 else "red"
         pnl_str = f"\n  P&L: [{pnl_color}]${pnl:+,.2f}[/{pnl_color}]"
 
+    src = entry.get("price_source", "live")
+    src_tag = f"  [dim]({src})[/dim]" if src != "live" else ""
+
     content = (
-        f"[{color}]{action}[/{color}] {entry['qty']} x {entry['symbol']}\n"
+        f"[{color}]{action}[/{color}] {entry['qty']} x {entry['symbol']}{src_tag}\n"
         f"  Market: ${entry['market_price']:,.2f}  →  Exec: ${entry['exec_price']:,.2f}\n"
         f"  Commission: ${entry['commission']:.2f}{pnl_str}\n"
         f"  Cash remaining: [bold]${remaining_cash:,.2f}[/bold]"
     )
-    console.print(Panel(content, title=f"Trade #{entry['id']}", border_style=color))
+    title = f"Trade #{entry['id']}"
+    if src != "live":
+        title += f"  [{entry['ts'][:10]}]"
+    console.print(Panel(content, title=title, border_style=color))
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +406,20 @@ def cmd_reset(ledger: dict, args):
 # CLI
 # ---------------------------------------------------------------------------
 
+def _add_time_travel_args(p):
+    """Add --date and --price to a subcommand parser."""
+    p.add_argument("--date", type=str, default=None,
+                   help="Historical date YYYY-MM-DD (backtest mode)")
+    p.add_argument("--price", type=float, default=None,
+                   help="Override price (skip Yahoo fetch entirely)")
+
+
+def _parse_date(date_str: str | None) -> date_type | None:
+    if date_str is None:
+        return None
+    return date_type.fromisoformat(date_str)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Paper Trading Engine")
     parser.add_argument("--ledger", default=str(DEFAULT_LEDGER), help="Path to ledger JSON")
@@ -350,24 +430,28 @@ def main():
     p_buy.add_argument("symbol")
     p_buy.add_argument("qty", type=int)
     p_buy.add_argument("--limit", type=float, default=None, help="Limit price")
+    _add_time_travel_args(p_buy)
 
     # sell
     p_sell = sub.add_parser("sell", help="Sell shares (close long)")
     p_sell.add_argument("symbol")
     p_sell.add_argument("qty", type=int)
     p_sell.add_argument("--limit", type=float, default=None, help="Limit price")
+    _add_time_travel_args(p_sell)
 
     # short
     p_short = sub.add_parser("short", help="Short sell")
     p_short.add_argument("symbol")
     p_short.add_argument("qty", type=int)
     p_short.add_argument("--limit", type=float, default=None, help="Limit price")
+    _add_time_travel_args(p_short)
 
     # cover
     p_cover = sub.add_parser("cover", help="Cover short position")
     p_cover.add_argument("symbol")
     p_cover.add_argument("qty", type=int)
     p_cover.add_argument("--limit", type=float, default=None, help="Limit price")
+    _add_time_travel_args(p_cover)
 
     # config
     p_cfg = sub.add_parser("config", help="View/edit account config")
@@ -386,14 +470,18 @@ def main():
     args = parser.parse_args()
     ledger = load_ledger(args.ledger)
 
+    override_date = _parse_date(getattr(args, "date", None))
+    override_price = getattr(args, "price", None)
+    validate_date(override_date)
+
     if args.cmd == "buy":
-        execute_buy(ledger, args.symbol, args.qty, args.limit)
+        execute_buy(ledger, args.symbol, args.qty, args.limit, override_price, override_date)
     elif args.cmd == "sell":
-        execute_sell(ledger, args.symbol, args.qty, args.limit)
+        execute_sell(ledger, args.symbol, args.qty, args.limit, override_price, override_date)
     elif args.cmd == "short":
-        execute_short(ledger, args.symbol, args.qty, args.limit)
+        execute_short(ledger, args.symbol, args.qty, args.limit, override_price, override_date)
     elif args.cmd == "cover":
-        execute_cover(ledger, args.symbol, args.qty, args.limit)
+        execute_cover(ledger, args.symbol, args.qty, args.limit, override_price, override_date)
     elif args.cmd == "config":
         cmd_config(ledger, args)
     elif args.cmd == "reset":
