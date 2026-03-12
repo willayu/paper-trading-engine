@@ -129,3 +129,53 @@
 - 持有 `AAPL` 空仓时，不能 `buy AAPL`（需先 `cover` 平仓）
 - 卖出数量不能超过持仓数量
 - 买入金额不能超过可用现金
+
+## 拆股与分红（Corporate Actions）
+
+### 数据来源
+
+Yahoo v8 chart API `events=div,splits` 参数，无需 crumb，与报价获取共享抗限流机制。
+
+### 防重复：last_corp_action_check
+
+ledger 顶层字段 `last_corp_action_check` (YYYY-MM-DD)，记录上次校正日期。
+只有日期 > last_check 且 <= today 的事件才会被处理。
+
+### SPLIT_ADJ 记录
+
+```json
+{
+  "id": "SPLIT-NVDA-2024-06-10",
+  "ts": "2024-06-10T20:00:00+00:00",
+  "action": "SPLIT_ADJ",
+  "symbol": "NVDA",
+  "split_ratio": "10:1",
+  "old_qty": 50,
+  "new_qty": 500,
+  "old_avg_cost": 1150.575,
+  "new_avg_cost": 115.0575
+}
+```
+
+调整规则：
+- 正拆（ratio >= 1）：`new_qty = old_qty × ratio`，`new_avg = old_avg ÷ ratio`
+- 反向拆股（ratio < 1）：`new_qty = floor(old_qty × ratio)`，碎股补偿为现金
+
+### DIVIDEND 记录
+
+```json
+{
+  "id": "DIV-NVDA-2024-12-05",
+  "ts": "2024-12-05T20:00:00+00:00",
+  "action": "DIVIDEND",
+  "symbol": "NVDA",
+  "dividend_per_share": 0.01,
+  "qty": 500,
+  "total_payout": 5.00
+}
+```
+
+规则：
+- 仅多仓获得分红派发：`cash += dividend × qty`
+- 空仓暂不扣除分红（简化处理）
+- 分红金额为 Yahoo 报告的每股税前金额

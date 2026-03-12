@@ -506,20 +506,36 @@ def show_trade_log(ledger: dict, n: int = 20):
     table.add_column("Time", style="dim")
     table.add_column("Action", style="bold")
     table.add_column("Symbol", style="cyan")
-    table.add_column("Qty", justify="right")
+    table.add_column("Detail", justify="right")
     table.add_column("Exec $", justify="right", style="magenta")
     table.add_column("P&L", justify="right")
     for t in recent:
-        pnl = t.get("realized_pnl")
-        pnl_str = ""
-        if pnl is not None:
-            color = "green" if pnl >= 0 else "red"
-            pnl_str = f"[{color}]{pnl:+,.2f}[/{color}]"
         ts_short = t["ts"][:19].replace("T", " ")
-        table.add_row(
-            t["id"], ts_short, t["action"], t["symbol"],
-            str(t["qty"]), f"{t['exec_price']:,.2f}", pnl_str,
-        )
+        action = t["action"]
+
+        if action == "SPLIT_ADJ":
+            table.add_row(
+                t["id"], ts_short, "[yellow]SPLIT[/yellow]", t["symbol"],
+                f"{t['old_qty']}→{t['new_qty']}", t.get("split_ratio", ""), "",
+            )
+        elif action == "DIVIDEND":
+            payout = t.get("total_payout", 0)
+            table.add_row(
+                t["id"], ts_short, "[green]DIV[/green]", t["symbol"],
+                str(t.get("qty", "")),
+                f"${t.get('dividend_per_share', 0):.3f}/sh",
+                f"[green]+{payout:,.2f}[/green]",
+            )
+        else:
+            pnl = t.get("realized_pnl")
+            pnl_str = ""
+            if pnl is not None:
+                color = "green" if pnl >= 0 else "red"
+                pnl_str = f"[{color}]{pnl:+,.2f}[/{color}]"
+            table.add_row(
+                t["id"], ts_short, action, t["symbol"],
+                str(t.get("qty", "")), f"{t.get('exec_price', 0):,.2f}", pnl_str,
+            )
     console.print(table)
 
 

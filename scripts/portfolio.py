@@ -9,6 +9,7 @@
 # ///
 """
 Portfolio viewer — shows positions, P&L, and account summary with live prices.
+Automatically applies pending corporate actions (splits/dividends) before display.
 Reads the ledger created by trade.py.
 """
 
@@ -40,6 +41,8 @@ except ImportError:
     sys.path.insert(0, str(_STOCK_PRO_SCRIPTS))
     from yf import _info_from_chart
 
+from corp_actions import apply_corp_actions
+
 
 def fetch_price(symbol: str) -> float | None:
     try:
@@ -52,6 +55,11 @@ def fetch_price(symbol: str) -> float | None:
 def load_ledger(path: str) -> dict:
     with open(path) as f:
         return json.load(f)
+
+
+def save_ledger(data: dict, path: str):
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +232,8 @@ def show_performance(ledger: dict):
 def main():
     parser = argparse.ArgumentParser(description="Paper Trading — Portfolio Viewer")
     parser.add_argument("--ledger", default=str(DEFAULT_LEDGER))
+    parser.add_argument("--no-adjust", action="store_true",
+                        help="Skip automatic corporate actions adjustment")
     sub = parser.add_subparsers(dest="cmd")
 
     p_show = sub.add_parser("show", help="Show open positions + account")
@@ -231,14 +241,23 @@ def main():
 
     sub.add_parser("perf", help="Compact performance summary")
 
+    sub.add_parser("adjust", help="Run corporate actions check only (splits/dividends)")
+
     args = parser.parse_args()
-    if not Path(args.ledger).exists():
+    ledger_path = args.ledger
+    if not Path(ledger_path).exists():
         console.print("[red]No ledger found. Run a trade first or use 'trade.py reset'.[/red]")
         sys.exit(1)
 
-    ledger = load_ledger(args.ledger)
+    ledger = load_ledger(ledger_path)
+    saver = lambda data: save_ledger(data, ledger_path)
 
-    if args.cmd == "perf":
+    if not getattr(args, "no_adjust", False) and ledger.get("positions"):
+        apply_corp_actions(ledger, save_fn=saver, verbose=True)
+
+    if args.cmd == "adjust":
+        pass
+    elif args.cmd == "perf":
         show_performance(ledger)
     else:
         show_portfolio(ledger, verbose=getattr(args, "verbose", False))

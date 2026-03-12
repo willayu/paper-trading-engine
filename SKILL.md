@@ -4,13 +4,14 @@ description: >-
   Virtual paper trading engine with position management: buy, sell, short, cover
   using real-time or historical Yahoo Finance prices. JSON-based ledger with
   slippage and commission simulation. Supports backtesting via --date/--price
-  injection. Use when the user wants to paper trade, simulate trades, backtest
-  strategies, manage a virtual portfolio, or check paper trading P&L.
+  injection. Automatic stock split and dividend adjustment. Use when the user
+  wants to paper trade, simulate trades, backtest strategies, manage a virtual
+  portfolio, or check paper trading P&L.
 ---
 
 # Paper Trading Engine
 
-本地 JSON 账本驱动的虚拟撮合系统。基于 Yahoo Finance 实时/历史报价执行买入、卖出、做空、平仓，支持滑点和手续费模拟，支持时间漫游回测。
+本地 JSON 账本驱动的虚拟撮合系统。基于 Yahoo Finance 实时/历史报价执行买入、卖出、做空、平仓，支持滑点和手续费模拟，支持时间漫游回测，自动处理拆股与分红。
 
 > **前置依赖**: 本 skill 复用 `stock-market-pro` 的 `yf.py` 获取报价（rate-limit bypass）。
 > 两个 skill 需在同一 `skills/` 目录下。
@@ -22,7 +23,8 @@ description: >-
 | 脚本 | 用途 |
 |------|------|
 | `scripts/trade.py` | 交易执行（buy/sell/short/cover）+ 配置 + 重置 |
-| `scripts/portfolio.py` | 持仓查看 + 账户总览 + 绩效报告 |
+| `scripts/portfolio.py` | 持仓查看 + 账户总览 + 绩效报告 + 自动校正 |
+| `scripts/corp_actions.py` | 拆股/分红检测与调整（可独立运行） |
 
 账本文件: `ledger.json`（自动创建，初始资金 $100,000）
 
@@ -147,6 +149,44 @@ python3 scripts/portfolio.py show -v
 
 ---
 
+## 拆股与分红自动校正
+
+每次运行 `portfolio.py show` 或 `portfolio.py perf` 时，系统自动：
+
+1. 通过 Yahoo v8 chart API 查询所有持仓标的的 Corporate Actions
+2. 检测自上次校正以来是否有新的拆股或分红
+3. 自动调整持仓（`SPLIT_ADJ`）和现金（`DIVIDEND`）
+4. 在 trade_log 中插入审计记录，不修改历史交易
+
+### 拆股处理
+
+- 正拆（如 10:1）：`qty × 10`，`avg_cost ÷ 10`
+- 反向拆股（如 1:10）：`qty ÷ 10`，碎股按市价补偿为现金
+
+### 分红处理
+
+- 仅多仓受益：`cash += dividend_per_share × qty`
+- 空仓不扣除分红（简化处理）
+
+### 手动触发 / 独立运行
+
+```bash
+# 仅执行校正，不显示持仓
+python3 scripts/portfolio.py adjust
+
+# 独立脚本 + 预览模式
+python3 scripts/corp_actions.py --dry-run
+
+# 跳过自动校正
+python3 scripts/portfolio.py show --no-adjust
+```
+
+### 防重复机制
+
+ledger 中的 `last_corp_action_check` 时间戳确保同一事件不会被重复应用。
+
+---
+
 ## 撮合逻辑
 
 1. **报价获取**: 实时 → Yahoo v8 chart API | 历史 → `--date` 自动查询 | 注入 → `--price` 直接使用
@@ -169,7 +209,7 @@ python3 scripts/portfolio.py show -v
 
 当用户要求查看账户时:
 
-1. `portfolio.py show -v` 获取完整持仓 + 已实现 P&L
+1. `portfolio.py show -v` 获取完整持仓 + 已实现 P&L（自动触发拆股/分红校正）
 2. `portfolio.py perf` 获取精简绩效摘要
 
 ## 更多细节
